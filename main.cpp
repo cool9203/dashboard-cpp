@@ -4,6 +4,9 @@
 // ImGui 核心
 #include "imgui.h"
 #include "imgui_impl_glfw.h"
+#if defined(__arm__) || defined(__aarch64__)
+#define IMGUI_IMPL_OPENGL_ES3
+#endif
 #include "imgui_impl_opengl3.h"
 
 // 視窗庫
@@ -48,9 +51,15 @@ int main() {
 
     // 綁定後端
     ImGui_ImplGlfw_InitForOpenGL(window, true);
-    ImGui_ImplOpenGL3_Init("#version 130");
+    #if defined(__arm__) || defined(__aarch64__)
+        ImGui_ImplOpenGL3_Init("#version 300 es");
+    #else
+        ImGui_ImplOpenGL3_Init("#version 130");
+    #endif
 
     // 綁定字型
+    // 注意：GetGlyphRangesChineseFull() 會包含數千個字元，生成非常大的紋理。
+    // 在樹莓派或低配顯卡上，建議只加載需要的範圍。
     io.Fonts->AddFontFromFileTTF("./msjh.ttc", 20.0f, NULL, io.Fonts->GetGlyphRangesChineseFull());
 
     // --- 3. 準備變數 ---
@@ -58,10 +67,16 @@ int main() {
     float f = 0.5f;
     std::vector<float> values = { 0.2f, 0.5f, 0.8f, 0.4f, 0.9f, 0.3f, 0.7f };
 
+    double last_time = glfwGetTime();
+    double target_fps = 240.0; 
+    double target_frame_time = 1.0 / target_fps;
+
     // --- 4. 主迴圈 ---
     while (!glfwWindowShouldClose(window)) {
+        double frame_start_time = glfwGetTime();
+
         // 處理輸入事件
-        glfwPollEvents();
+        glfwPollEvents(); 
 
         // 按下 ESC 鍵退出全螢幕程式
         if (glfwGetKey(window, GLFW_KEY_ESCAPE) == GLFW_PRESS)
@@ -90,10 +105,6 @@ int main() {
         // 簡易內建統計圖 (ImGui 自帶，非 ImPlot)
         ImGui::PlotLines("歷史數據", values.data(), values.size(), 0, "模擬波形", 0.0f, 1.0f, ImVec2(0, 150));
 
-        if (ImGui::Button("儲存當前數據", ImVec2(200, 40))) {
-            MySaveFunction();
-        }
-
         ImGui::TextColored(ImVec4(1.0f, 1.0f, 0.0f, 1.0f), "提示：按 ESC 鍵退出程式");
         
         ImGui::End();
@@ -108,6 +119,14 @@ int main() {
         
         ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
         glfwSwapBuffers(window);
+
+        // 控制幀率：計算本幀工作時間，並等待剩餘時間
+        double frame_end_time = glfwGetTime();
+        double frame_elapsed = frame_end_time - frame_start_time;
+        double wait_time = target_frame_time - frame_elapsed;
+        if (wait_time > 0.0) {
+            glfwWaitEventsTimeout(wait_time);
+        }
     }
 
     // --- 6. 清理 ---
