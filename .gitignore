@@ -1,4 +1,4 @@
 *.o
 *.ini
 main
-security-building-1f-dashboard
+dashboard-cpp
