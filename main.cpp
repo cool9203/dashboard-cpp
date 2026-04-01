@@ -66,11 +66,10 @@ std::atomic<bool> g_IsFetching(false);
 class DataFetcher {
 public:
     static void FetchAll(const std::string& base_url) {
-        // TODO: 把 base_url 改成環境變數, 這邊使用到傳入的 base_url
         if (g_IsFetching) return;
         g_IsFetching = true;
 
-        std::thread([](const std::string& base_url) {
+        std::thread([base_url]() {
             try {
                 httplib::Client cli(base_url);
                 cli.set_connection_timeout(5);
@@ -93,8 +92,8 @@ public:
                 }
 
                 // 2. 抓取可買商品
-                // TODO: 可買商品抓取全部
-                auto res_avail = cli.Get("/api/consumer/products/available?limit=8");
+                // TODO: sort by 剩餘數量, 從多到少
+                auto res_avail = cli.Get("/api/consumer/products/available");
                 if (res_avail && res_avail->status == 200) {
                     auto j = json::parse(res_avail->body);
                     if (j.contains("items")) {
@@ -239,7 +238,7 @@ int main() {
         // 定期重新整理 (每 refresh_interval 秒)
         auto now = std::chrono::system_clock::now();
         if (std::chrono::duration_cast<std::chrono::seconds>(now - last_refresh).count() >= refresh_interval) {
-            DataFetcher::FetchAll();
+            DataFetcher::FetchAll(base_url);
             last_refresh = now;
         }
 
@@ -288,6 +287,7 @@ int main() {
         ImGui::BeginGroup();
         {
             // 1. 尖峰時段圖表
+            // TODO: 圖表底下要有時間軸, 從 00:00 ~ 23:00
             std::string date_str = "日期：2026-03-26 ~ 04-01";
             float date_str_width = ImGui::CalcTextSize(date_str.c_str()).x;
             ImGui::BeginChild("PeakHours", ImVec2(window_width * 0.73f, window_height * 0.55f), true, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
@@ -303,11 +303,28 @@ int main() {
             ImGui::BeginChild("BottomLeftSplit", ImVec2(window_width * 0.73f, window_height * 0.42f), false);
             {
                 // 可買商品 (50%)
-                // TODO: 抓取全部可買商品，然後輪播顯示，每 3 秒換一個，並且做分頁卡
                 ImGui::BeginChild("AvailableProds", ImVec2(ImGui::GetWindowWidth() * 0.49f, 0), true);
                 ImGui::Text("現在可買商品");
                 ImGui::Separator();
-                for (auto& p : uiData.available_products) {
+
+                int items_per_page = 8;
+                int total_items = uiData.available_products.size();
+                int total_pages = (total_items + items_per_page - 1) / items_per_page;
+                if (total_pages == 0) total_pages = 1;
+
+                static int current_page = 0;
+                static double last_page_change_time = 0;
+                if (ImGui::GetTime() - last_page_change_time > 3.0) {
+                    current_page = (current_page + 1) % total_pages;
+                    last_page_change_time = ImGui::GetTime();
+                }
+
+                int start_idx = current_page * items_per_page;
+                for (int i = 0; i < items_per_page; i++) {
+                    int idx = start_idx + i;
+                    if (idx >= total_items) break;
+                    auto& p = uiData.available_products[idx];
+
                     ImGui::Text("%s", p.name.c_str());
                     ImGui::SameLine(ImGui::GetWindowWidth() - 180);
                     ImGui::TextDisabled("NT$ %.0f", p.price);
@@ -319,6 +336,25 @@ int main() {
                     else
                         DrawStatusTag("暫無庫存", ImVec4(0.5f, 0.2f, 0.2f, 0.8f));
                 }
+
+                // 繪製分頁圓點
+                ImGui::SetCursorPosY(ImGui::GetWindowHeight() - 25);
+                float dot_radius = 4.0f;
+                float dot_spacing = 12.0f;
+                float total_dots_width = total_pages * dot_radius * 2 + (total_pages - 1) * dot_spacing;
+                ImGui::SetCursorPosX((ImGui::GetWindowWidth() - total_dots_width) * 0.5f);
+                
+                // 提交一個 Dummy 項目以擴展視窗邊界，避免 assertion 錯誤
+                ImGui::Dummy(ImVec2(total_dots_width, dot_radius * 2));
+
+                ImDrawList* draw_list = ImGui::GetWindowDrawList();
+                ImVec2 dot_start_pos = ImGui::GetItemRectMin(); // 使用 Dummy 的起始位置
+                for (int i = 0; i < total_pages; i++) {
+                    ImVec2 center = ImVec2(dot_start_pos.x + i * (dot_radius * 2 + dot_spacing) + dot_radius, dot_start_pos.y + dot_radius);
+                    ImU32 color = (i == current_page) ? IM_COL32(100, 150, 255, 255) : IM_COL32(100, 100, 100, 150);
+                    draw_list->AddCircleFilled(center, dot_radius, color);
+                }
+
                 ImGui::EndChild();
 
                 ImGui::SameLine();
