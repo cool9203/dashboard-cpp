@@ -9,6 +9,7 @@
 #include <thread>
 #include <mutex>
 #include <atomic>
+#include <algorithm>
 
 // 第三方庫 (位於 includes 目錄)
 #include "includes/httplib.h"
@@ -92,7 +93,6 @@ public:
                 }
 
                 // 2. 抓取可買商品
-                // TODO: sort by 剩餘數量, 從多到少
                 auto res_avail = cli.Get("/api/consumer/products/available");
                 if (res_avail && res_avail->status == 200) {
                     auto j = json::parse(res_avail->body);
@@ -104,6 +104,11 @@ public:
                             p.quantity = item.value("current_quantity", 0);
                             newData.available_products.push_back(p);
                         }
+
+                        // 排序：從多到少
+                        std::sort(newData.available_products.begin(), newData.available_products.end(), [](const Product& a, const Product& b) {
+                            return a.quantity > b.quantity;
+                        });
                     }
                 }
 
@@ -287,14 +292,28 @@ int main() {
         ImGui::BeginGroup();
         {
             // 1. 尖峰時段圖表
-            // TODO: 圖表底下要有時間軸, 從 00:00 ~ 23:00
             std::string date_str = "日期：2026-03-26 ~ 04-01";
             float date_str_width = ImGui::CalcTextSize(date_str.c_str()).x;
             ImGui::BeginChild("PeakHours", ImVec2(window_width * 0.73f, window_height * 0.55f), true, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
             ImGui::Text("尖峰與順暢時段");
             ImGui::SameLine(ImGui::GetWindowWidth() - date_str_width - 15);
             ImGui::Text(date_str.c_str());
-            ImGui::PlotLines("##Chart", uiData.hourly_traffic.data(), uiData.hourly_traffic.size(), 0, NULL, 0.0f, FLT_MAX, ImVec2(ImGui::GetWindowWidth() - 30, ImGui::GetWindowHeight() - 60));
+            ImGui::PlotLines("##Chart", uiData.hourly_traffic.data(), uiData.hourly_traffic.size(), 0, NULL, 0.0f, FLT_MAX, ImVec2(ImGui::GetWindowWidth() - 30, ImGui::GetWindowHeight() - 100));
+
+            // 繪製時間軸 (底下的 00:00 ~ 23:00)
+            float chart_width = ImGui::GetItemRectSize().x;
+            float start_x = ImGui::GetCursorPosX() + 10;
+            float axis_y = ImGui::GetWindowHeight() - 35;
+
+            for (int h = 0; h <= 21; h += 3) {
+                char label[10];
+                snprintf(label, sizeof(label), "%02d:00", h);
+                float x_offset = (float)h / 23.0f * (chart_width - 40); 
+                ImGui::SetCursorPos(ImVec2(start_x + x_offset, axis_y));
+                ImGui::TextDisabled("%s", label);
+                ImGui::SameLine();
+            }
+            ImGui::Dummy(ImVec2(0, 20)); // 為底部留點空間
             ImGui::EndChild();
 
             ImGui::Spacing();
@@ -326,15 +345,31 @@ int main() {
                     auto& p = uiData.available_products[idx];
 
                     ImGui::Text("%s", p.name.c_str());
-                    ImGui::SameLine(ImGui::GetWindowWidth() - 180);
-                    ImGui::TextDisabled("NT$ %.0f", p.price);
-                    ImGui::SameLine(ImGui::GetWindowWidth() - 90);
+                    
+                    // 計算位置以靠右對齊多個標籤
+                    float right_pos = ImGui::GetWindowWidth() - 10;
+                    float status_w = 90;
+                    float qty_w = 110;
+                    float price_w = 80;
+
+                    // 價格標籤
+                    ImGui::SameLine(right_pos - status_w - qty_w - price_w);
+                    char p_str[32]; snprintf(p_str, sizeof(p_str), "NT$ %.0f", p.price);
+                    DrawStatusTag(p_str, ImVec4(0.12f, 0.18f, 0.28f, 1.0f));
+
+                    // 數量標籤
+                    ImGui::SameLine(right_pos - status_w - qty_w);
+                    char q_str[32]; snprintf(q_str, sizeof(q_str), "剩餘數量 %d", p.quantity);
+                    DrawStatusTag(q_str, ImVec4(0.12f, 0.18f, 0.28f, 1.0f));
+
+                    // 狀態標籤
+                    ImGui::SameLine(right_pos - status_w);
                     if (p.quantity > 5)
                         DrawStatusTag("供應充足", ImVec4(0.2f, 0.5f, 0.2f, 0.8f));
+                    else if (p.quantity > 2)
+                        DrawStatusTag("數量有限", ImVec4(0.5f, 0.5f, 0.2f, 0.8f));
                     else if (p.quantity > 0)
-                        DrawStatusTag("少量供應", ImVec4(0.5f, 0.5f, 0.2f, 0.8f));
-                    else
-                        DrawStatusTag("暫無庫存", ImVec4(0.5f, 0.2f, 0.2f, 0.8f));
+                        DrawStatusTag("即將完售", ImVec4(0.5f, 0.2f, 0.2f, 0.8f));
                 }
 
                 // 繪製分頁圓點
