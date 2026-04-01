@@ -2,3 +2,5 @@
 *.ini
 main
 dashboard-cpp
+dockcross-arm64
+build*

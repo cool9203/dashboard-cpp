@@ -32,8 +32,11 @@ LIBS =
 ##---------------------------------------------------------------------
 
 ## This assumes a GL ES library available in the system, e.g. libGLESv2.so
-# CXXFLAGS += -DIMGUI_IMPL_OPENGL_ES2
-# LINUX_GL_LIBS = -lGLESv2
+
+ifeq ($(UNAME_S), arm64) # arm64
+	CXXFLAGS += -DIMGUI_IMPL_OPENGL_ES2
+	LINUX_GL_LIBS = -lGLESv2
+endif
 
 ##---------------------------------------------------------------------
 ## BUILD FLAGS PER PLATFORM
