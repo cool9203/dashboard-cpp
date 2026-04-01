@@ -5,6 +5,16 @@
 #include <chrono>
 #include <iomanip>
 #include <cstdlib>
+#include <cfloat>
+#include <thread>
+#include <mutex>
+#include <atomic>
+
+// 第三方庫 (位於 includes 目錄)
+#include "includes/httplib.h"
+#include "includes/json.hpp"
+
+using json = nlohmann::json;
 
 // ImGui 核心
 #include "imgui.h"
@@ -22,6 +32,131 @@ std::string GetEnv(const std::string& key, const std::string& defaultValue) {
     const char* val = std::getenv(key.c_str());
     return (val == nullptr) ? defaultValue : std::string(val);
 }
+
+// --- 資料結構 ---
+struct Product {
+    std::string name;
+    std::string brand;
+    float price;
+    int quantity;
+    float score; // 用於熱門商品進度條
+};
+
+struct TrafficPoint {
+    int hour;
+    float count;
+};
+
+struct DashboardData {
+    std::vector<float> hourly_traffic = std::vector<float>(24, 0.0f);
+    std::vector<Product> available_products;
+    std::vector<Product> top_products;
+    std::string last_update_time = "尚未更新";
+    std::string promo_product_name = "請稍候...";
+    std::string promo_product_desc = "";
+    float promo_product_price = 0.0f;
+    int promo_product_qty = 0;
+};
+
+DashboardData g_DashboardData;
+std::mutex g_DataMutex;
+std::atomic<bool> g_IsFetching(false);
+
+// --- API 抓取邏輯 ---
+class DataFetcher {
+public:
+    static void FetchAll(const std::string& base_url) {
+        // TODO: 把 base_url 改成環境變數, 這邊使用到傳入的 base_url
+        if (g_IsFetching) return;
+        g_IsFetching = true;
+
+        std::thread([](const std::string& base_url) {
+            try {
+                httplib::Client cli(base_url);
+                cli.set_connection_timeout(5);
+                cli.set_read_timeout(5);
+
+                DashboardData newData;
+
+                // 1. 抓取流量資料
+                auto res_traffic = cli.Get("/api/consumer/traffic/hourly?days=7&split=combined");
+                if (res_traffic && res_traffic->status == 200) {
+                    auto j = json::parse(res_traffic->body);
+                    if (j.contains("series")) {
+                        for (auto& item : j["series"]) {
+                            int hour = item["hour_of_day"];
+                            if (hour >= 0 && hour < 24) {
+                                newData.hourly_traffic[hour] = (float)item["transaction_count"];
+                            }
+                        }
+                    }
+                }
+
+                // 2. 抓取可買商品
+                // TODO: 可買商品抓取全部
+                auto res_avail = cli.Get("/api/consumer/products/available?limit=8");
+                if (res_avail && res_avail->status == 200) {
+                    auto j = json::parse(res_avail->body);
+                    if (j.contains("items")) {
+                        for (auto& item : j["items"]) {
+                            Product p;
+                            p.name = item.value("product_name", "未知");
+                            p.price = item.value("price", 0.0f);
+                            p.quantity = item.value("current_quantity", 0);
+                            newData.available_products.push_back(p);
+                        }
+                    }
+                }
+
+                // 3. 抓取熱門商品
+                auto res_top = cli.Get("/api/consumer/products/top?days=7&top_n=15");
+                if (res_top && res_top->status == 200) {
+                    auto j = json::parse(res_top->body);
+                    if (j.contains("items")) {
+                        float max_count = 1.0f;
+                        // 先找出最大值做歸一化
+                        for (auto& item : j["items"]) {
+                            float count = item.value("sold_count", 0.0f);
+                            if (count > max_count) max_count = count;
+                        }
+
+                        for (auto& item : j["items"]) {
+                            Product p;
+                            p.name = item.value("product_name", "未知");
+                            p.score = (float)item.value("sold_count", 0.0f) / max_count;
+                            newData.top_products.push_back(p);
+                        }
+                    }
+                }
+
+                // 4. 商品推薦 (取可買商品的第一個作為推薦)
+                if (!newData.available_products.empty()) {
+                    auto& p = newData.available_products[0];
+                    newData.promo_product_name = p.name;
+                    newData.promo_product_price = p.price;
+                    newData.promo_product_qty = p.quantity;
+                    newData.promo_product_desc = "今日推薦商品，歡迎選購！";
+                }
+
+                // 更新時間
+                auto now = std::chrono::system_clock::now();
+                std::time_t t = std::chrono::system_clock::to_time_t(now);
+                char time_str[20];
+                std::strftime(time_str, sizeof(time_str), "%H:%M:%S", std::localtime(&t));
+                newData.last_update_time = time_str;
+
+                // 更新全域資料
+                {
+                    std::lock_guard<std::mutex> lock(g_DataMutex);
+                    g_DashboardData = std::move(newData);
+                }
+            } catch (...) {
+                // 忽略錯誤
+            }
+            g_IsFetching = false;
+        }).detach();
+    }
+};
 
 // --- 定義樣式顏色 ---
 void SetupTheme() {
@@ -93,18 +228,32 @@ int main() {
     // 綁定字型
     io.Fonts->AddFontFromFileTTF(GetEnv("FONT_PATH", "./msjh.ttc").c_str(), 22.0f, NULL, io.Fonts->GetGlyphRangesChineseFull());
 
-    // --- 3. 準備模擬資料 ---
-    std::vector<float> chart_data = { 0.1f, 0.1f, 0.1f, 0.15f, 0.3f, 0.5f, 0.4f, 0.45f, 0.9f, 0.45f, 0.4f, 0.5f, 0.35f, 0.2f, 0.15f, 0.25f, 0.15f, 0.15f };
-    const char* hot_products[] = { "蜂蜜紅茶", "優質高蛋白牛乳 無加糖", "低糖錫蘭紅茶", "無糖台灣金萱茶", "鮮奶茶", "奶茶400ml", "錫蘭紅茶" };
-    float hot_scores[] = { 0.95f, 0.85f, 0.82f, 0.78f, 0.70f, 0.65f, 0.60f };
+    // --- 3. 準備資料 ---
+    std::string base_url = GetEnv("API_URL", "http://dashboardapi.aikcitri.qzz.io");
+    int refresh_interval = std::stoi(GetEnv("REFRESH_INTERVAL", "60").c_str());
+    DataFetcher::FetchAll(base_url); // 初始抓取
+    auto last_refresh = std::chrono::system_clock::now();
 
     // --- 4. 主迴圈 ---
     while (!glfwWindowShouldClose(window)) {
-        // 取得當前時間
+        // 定期重新整理 (每 refresh_interval 秒)
         auto now = std::chrono::system_clock::now();
+        if (std::chrono::duration_cast<std::chrono::seconds>(now - last_refresh).count() >= refresh_interval) {
+            DataFetcher::FetchAll();
+            last_refresh = now;
+        }
+
+        // 取得當前時間
         std::time_t t = std::chrono::system_clock::to_time_t(now);
         char now_time_h_m_s_str[20];
         std::strftime(now_time_h_m_s_str, sizeof(now_time_h_m_s_str), "%H:%M:%S", std::localtime(&t));
+
+        // 鎖定資料快取以供 UI 使用
+        DashboardData uiData;
+        {
+            std::lock_guard<std::mutex> lock(g_DataMutex);
+            uiData = g_DashboardData;
+        }
 
         glfwPollEvents(); 
 
@@ -120,12 +269,13 @@ int main() {
         ImGui::Begin("DashboardMain", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove);
 
         // --- Header ---
-        std::string header_str = "最後更新：%s | 更新倒數：即時 59 秒";
-        float header_str_width = ImGui::CalcTextSize(header_str.c_str()).x;
+        std::string header_str = "最後更新：%s | 更新倒數：%d 秒";
+        int countdown = refresh_interval - std::chrono::duration_cast<std::chrono::seconds>(now - last_refresh).count();
+        float header_str_width = ImGui::CalcTextSize(header_str.c_str()).x + 100;
         ImGui::PushFont(io.Fonts->Fonts[0]);
         ImGui::TextColored(ImVec4(0.4f, 0.6f, 0.9f, 1.0f), "消費者儀表板");
         ImGui::SameLine(ImGui::GetWindowWidth() - header_str_width - 50);
-        ImGui::Text(header_str.c_str(), now_time_h_m_s_str);
+        ImGui::Text(header_str.c_str(), uiData.last_update_time.c_str(), countdown);
         ImGui::PopFont();
         ImGui::Separator();
         ImGui::Spacing();
@@ -138,13 +288,13 @@ int main() {
         ImGui::BeginGroup();
         {
             // 1. 尖峰時段圖表
-            std::string date_str = "日期：2026-03-25 ~ 03-31";
+            std::string date_str = "日期：2026-03-26 ~ 04-01";
             float date_str_width = ImGui::CalcTextSize(date_str.c_str()).x;
             ImGui::BeginChild("PeakHours", ImVec2(window_width * 0.73f, window_height * 0.55f), true, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
             ImGui::Text("尖峰與順暢時段");
             ImGui::SameLine(ImGui::GetWindowWidth() - date_str_width - 15);
             ImGui::Text(date_str.c_str());
-            ImGui::PlotLines("##Chart", chart_data.data(), chart_data.size(), 0, NULL, 0.0f, 1.0f, ImVec2(ImGui::GetWindowWidth() - 30, ImGui::GetWindowHeight() - 60));
+            ImGui::PlotLines("##Chart", uiData.hourly_traffic.data(), uiData.hourly_traffic.size(), 0, NULL, 0.0f, FLT_MAX, ImVec2(ImGui::GetWindowWidth() - 30, ImGui::GetWindowHeight() - 60));
             ImGui::EndChild();
 
             ImGui::Spacing();
@@ -153,17 +303,21 @@ int main() {
             ImGui::BeginChild("BottomLeftSplit", ImVec2(window_width * 0.73f, window_height * 0.42f), false);
             {
                 // 可買商品 (50%)
+                // TODO: 抓取全部可買商品，然後輪播顯示，每 3 秒換一個，並且做分頁卡
                 ImGui::BeginChild("AvailableProds", ImVec2(ImGui::GetWindowWidth() * 0.49f, 0), true);
                 ImGui::Text("現在可買商品");
                 ImGui::Separator();
-                const char* items[] = { "愛玉", "瑪奇機能氣泡飲", "曼特寧咖啡豆巧克球", "IP錫蘭紅茶餅" };
-                const char* prices[] = { "NT$ 12", "NT$ 20", "NT$ 60", "NT$ 50" };
-                for (int i = 0; i < 4; i++) {
-                    ImGui::Text("%s", items[i]);
+                for (auto& p : uiData.available_products) {
+                    ImGui::Text("%s", p.name.c_str());
                     ImGui::SameLine(ImGui::GetWindowWidth() - 180);
-                    ImGui::TextDisabled("%s", prices[i]);
+                    ImGui::TextDisabled("NT$ %.0f", p.price);
                     ImGui::SameLine(ImGui::GetWindowWidth() - 90);
-                    DrawStatusTag("供應充足", ImVec4(0.2f, 0.5f, 0.2f, 0.8f));
+                    if (p.quantity > 5)
+                        DrawStatusTag("供應充足", ImVec4(0.2f, 0.5f, 0.2f, 0.8f));
+                    else if (p.quantity > 0)
+                        DrawStatusTag("少量供應", ImVec4(0.5f, 0.5f, 0.2f, 0.8f));
+                    else
+                        DrawStatusTag("暫無庫存", ImVec4(0.5f, 0.2f, 0.2f, 0.8f));
                 }
                 ImGui::EndChild();
 
@@ -174,11 +328,13 @@ int main() {
                 ImGui::Text("替代推薦與商品介紹");
                 ImGui::Separator();
                 ImGui::Spacing();
-                ImGui::TextColored(ImVec4(1, 1, 1, 1), "無加糖厚濃高纖黑豆奶");
-                ImGui::TextDisabled("NT$ 32"); 
+                ImGui::TextColored(ImVec4(1, 1, 1, 1), "%s", uiData.promo_product_name.c_str());
+                ImGui::TextDisabled("NT$ %.0f", uiData.promo_product_price); 
                 ImGui::SameLine();
-                DrawStatusTag("剩餘數量 2", ImVec4(0.6f, 0.2f, 0.1f, 0.8f));
-                ImGui::TextWrapped("375ml\n每瓶含20g蛋白質\n...");
+                char qty_str[32];
+                snprintf(qty_str, sizeof(qty_str), "剩餘數量 %d", uiData.promo_product_qty);
+                DrawStatusTag(qty_str, ImVec4(0.6f, 0.2f, 0.1f, 0.8f));
+                ImGui::TextWrapped("%s", uiData.promo_product_desc.c_str());
                 ImGui::EndChild();
             }
             ImGui::EndChild();
@@ -191,10 +347,11 @@ int main() {
         ImGui::BeginChild("HotProducts", ImVec2(0, 0), true);
         ImGui::Text("熱門商品 Top 15");
         ImGui::Separator();
-        for (int i = 0; i < 7; i++) {
-            ImGui::Text("%d. %s", i + 1, hot_products[i]);
+        for (size_t i = 0; i < uiData.top_products.size(); i++) {
+            auto& p = uiData.top_products[i];
+            ImGui::Text("%zu. %s", i + 1, p.name.c_str());
             ImGui::PushStyleColor(ImGuiCol_PlotHistogram, ImVec4(0.3f, 0.4f, 0.8f, 0.8f));
-            ImGui::ProgressBar(hot_scores[i], ImVec2(-1, 15), "");
+            ImGui::ProgressBar(p.score, ImVec2(-1, 15), "");
             ImGui::PopStyleColor();
             ImGui::Spacing();
         }
